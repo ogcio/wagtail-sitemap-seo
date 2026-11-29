@@ -8,6 +8,7 @@ from io import BytesIO
 from typing import Optional
 
 from django.conf import settings
+from django.core.management.base import CommandError
 from wagtail.models import Locale, Page, Site
 
 from .base import BaseBuilder
@@ -47,6 +48,8 @@ class RootBuilder(BaseBuilder):
     # XML generation
     # -----------------------------
     def site_map_init(self, root: bool = False):
+        if root:
+            return ET.Element("sitemapindex", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
         xml_root = ET.Element("urlset")
         xml_root.attrib["xmlns:xsi"] = "http://www.w3.org/2001/XMLSchema-instance"
         xml_root.attrib["xmlns:xhtml"] = "http://www.w3.org/1999/xhtml"
@@ -58,17 +61,17 @@ class RootBuilder(BaseBuilder):
         return xml_root
 
     def add_xml_root(self, xml_root):
-        sitemap_index = ET.Element("sitemapindex")
-        sitemap_index.attrib["xmlns"] = "http://www.sitemaps.org/schemas/sitemap/0.9"
+        # Older callers pass a urlset from site_map_init() here.
+        if xml_root.tag != "sitemapindex":
+            xml_root = self.site_map_init(root=True)
 
         for page in self.root_pages:
             # IMPORTANT: BaseBuilder.build_root_elem should not rely on page.get_url()
             # outside a request. Prefer:
             #   page.relative_url(self._site_obj)  OR  page.get_full_url(site=self._site_obj)
             elem = self.build_root_elem(page)
-            sitemap_index.append(elem)
+            xml_root.append(elem)
 
-        xml_root.append(sitemap_index)
         tree = ET.ElementTree(xml_root)
 
         out_name = "root_map.xml"
@@ -166,18 +169,16 @@ class RootBuilder(BaseBuilder):
     def _load_urls_from_root(self):
         seo_map_url = getattr(settings, "SEO_MAP_URL", None)
         if not seo_map_url:
-            logger.warning("[root-sitemap] settings.SEO_MAP_URL not set; skipping root sitemap build")
-            return
+            raise CommandError("SEO_MAP_URL must be set before building the sitemap index.")
 
         logger.info("[root-sitemap] Loading CSV: %s", seo_map_url)
-
         try:
-            response = urllib.request.urlopen(seo_map_url)
-        except Exception:
-            logger.exception("[root-sitemap] Failed to fetch CSV from %s", seo_map_url)
-            return
+            with urllib.request.urlopen(seo_map_url) as response:
+                lines = [line.decode("utf-8-sig" if i == 0 else "utf-8")
+                         for i, line in enumerate(response)]
+        except (OSError, ValueError) as exc:
+            raise CommandError("Could not read the sitemap source CSV.") from exc
 
-        lines = [line.decode("utf-8") for line in response.readlines()]
         cr = csv.reader(lines)
 
         raw_paths: list[str] = []
@@ -191,7 +192,6 @@ class RootBuilder(BaseBuilder):
 
         found = 0
         missing = 0
-        invalid_locale = 0
 
         for public_path in raw_paths:
             lang_guess, suffix = self._extract_language_and_suffix(public_path)
@@ -203,8 +203,7 @@ class RootBuilder(BaseBuilder):
             if lang_guess:
                 locale = self._get_locale(lang_guess)
                 if locale is None:
-                    invalid_locale += 1
-                    logger.warning("[root-sitemap] Unknown locale prefix '%s' in path: %s", lang_guess, public_path)
+                    suffix = public_path.lstrip("/")
 
             if locale is None:
                 locale = self._site_obj.root_page.locale  # type: ignore[assignment]
@@ -242,6 +241,6 @@ class RootBuilder(BaseBuilder):
             self.root_pages.append(page)
 
         logger.info(
-            "[root-sitemap] Done. found=%d missing=%d invalid-locale=%d",
-            found, missing, invalid_locale
+            "[root-sitemap] Done. found=%d missing=%d",
+            found, missing
         )
